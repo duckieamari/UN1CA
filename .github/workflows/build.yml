@@ -2,6 +2,11 @@ name: Build
 
 on:
   workflow_dispatch:
+    inputs:
+      target:
+        description: "Target to build (codename, or 'all')"
+        required: true
+        default: "a23xq"
   pull_request:
   push:
     branches:
@@ -9,12 +14,14 @@ on:
 
 jobs:
   build:
+    # Manual runs build only the chosen target; push/PR runs build the whole matrix
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == matrix.target
     runs-on: ubuntu-24.04
 
     strategy:
       fail-fast: false
       matrix:
-        target: [a52q, a52sxq, a52xq, a71, a72q, a73xq, b0q, dm1q, dm2q, dm3q, g0q, m52xq, r0q, r8q, r9q, r9q2]
+        target: [a23xq, a52q, a52sxq, a52xq, a71, a72q, a73xq, b0q, dm1q, dm2q, dm3q, g0q, m52xq, r0q, r8q, r9q, r9q2]
 
     steps:
       - name: Checkout repo
@@ -39,6 +46,9 @@ jobs:
           retain: 'compiler_cmake'
 
       - name: Set up build environment
+        env:
+          PLATFORM_KEY_PK8: ${{ secrets.PLATFORM_KEY_PK8 }}
+          PLATFORM_KEY_PEM: ${{ secrets.PLATFORM_KEY_PEM }}
         run: |
           sudo apt update
           DEBIAN_FRONTEND=noninteractive sudo apt install -yq \
@@ -48,8 +58,13 @@ jobs:
           sudo modprobe erofs f2fs
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          echo -n "${{ secrets.PLATFORM_KEY_PK8 }}" | base64 --decode > security/unica_platform.pk8
-          echo -n "${{ secrets.PLATFORM_KEY_PEM }}" | base64 --decode > security/unica_platform.x509.pem
+          # Only write the signing keys if the secrets exist
+          if [ -n "$PLATFORM_KEY_PK8" ] && [ -n "$PLATFORM_KEY_PEM" ]; then
+            echo -n "$PLATFORM_KEY_PK8" | base64 --decode > security/unica_platform.pk8
+            echo -n "$PLATFORM_KEY_PEM" | base64 --decode > security/unica_platform.x509.pem
+          else
+            echo "::warning::PLATFORM_KEY_PK8/PLATFORM_KEY_PEM secrets not set, building without custom platform keys"
+          fi
 
       - name: Set up JDK 11
         uses: actions/setup-java@v4
@@ -76,7 +91,27 @@ jobs:
           source ./buildenv.sh ${{ matrix.target }}
           ./scripts/extract_fw.sh
 
-      - name: Build ROM
+      # push / PR: compile check only (no flashable output)
+      - name: Build ROM (check only)
+        if: github.event_name != 'workflow_dispatch'
         run: |
           source ./buildenv.sh ${{ matrix.target }}
           ./scripts/make_rom.sh --no-rom-zip --no-rom-tar
+
+      # manual run: full build with flashable zip
+      - name: Build ROM
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          source ./buildenv.sh ${{ matrix.target }}
+          ./scripts/make_rom.sh
+
+      - name: Upload ROM
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: UN1CA-${{ matrix.target }}
+          path: |
+            out/*.zip
+            out/*.tar
+          if-no-files-found: error
+          retention-days: 7
