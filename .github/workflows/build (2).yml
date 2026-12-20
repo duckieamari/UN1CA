@@ -1,0 +1,142 @@
+name: Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Target to build (codename, or 'all')"
+        required: true
+        default: "a23xq"
+  pull_request:
+  push:
+    branches:
+      - 'fourteen'
+
+jobs:
+  matrix:
+    runs-on: ubuntu-24.04
+    outputs:
+      targets: ${{ steps.set.outputs.targets }}
+    steps:
+      - name: Pick targets
+        id: set
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_TARGET: ${{ inputs.target }}
+        run: |
+          ALL='["a23xq","a52q","a52sxq","a52xq","a71","a72q","a73xq","b0q","dm1q","dm2q","dm3q","g0q","m52xq","r0q","r8q","r9q","r9q2"]'
+          if [ "$EVENT" = "workflow_dispatch" ] && [ "$INPUT_TARGET" != "all" ]; then
+            if ! echo "$INPUT_TARGET" | grep -qE '^[a-z0-9]+$'; then
+              echo "::error::Invalid target name"; exit 1
+            fi
+            echo "targets=[\"$INPUT_TARGET\"]" >> "$GITHUB_OUTPUT"
+          else
+            echo "targets=$ALL" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: matrix
+    runs-on: ubuntu-24.04
+
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.matrix.outputs.targets) }}
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+        with:
+          submodules: 'recursive'
+
+      - name: Free disk space (1/3)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force
+          sudo docker builder prune -a
+
+      - name: Free disk space (2/3)
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+
+      - name: Free disk space (3/3)
+        uses: rokibhasansagar/slimhub_actions@main
+        with:
+          retain: 'compiler_cmake'
+
+      - name: Set up build environment
+        env:
+          PLATFORM_KEY_PK8: ${{ secrets.PLATFORM_KEY_PK8 }}
+          PLATFORM_KEY_PEM: ${{ secrets.PLATFORM_KEY_PEM }}
+        run: |
+          sudo apt update
+          DEBIAN_FRONTEND=noninteractive sudo apt install -yq \
+            attr ccache clang ffmpeg golang \
+            libbrotli-dev libgtest-dev libprotobuf-dev libunwind-dev libpcre2-dev \
+            libzstd-dev lld protobuf-compiler webp fuse3
+          # The runner's kernel extra-modules package isn't always in the mirror; don't fail on it
+          sudo apt install -yq "linux-modules-extra-$(uname -r)" \
+            || echo "::warning::linux-modules-extra-$(uname -r) not available, skipping"
+          sudo modprobe erofs || true
+          sudo modprobe f2fs || true
+          grep -E 'erofs|f2fs' /proc/filesystems || echo "::warning::erofs/f2fs not loaded in kernel"
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # Only write the signing keys if the secrets exist
+          if [ -n "$PLATFORM_KEY_PK8" ] && [ -n "$PLATFORM_KEY_PEM" ]; then
+            echo -n "$PLATFORM_KEY_PK8" | base64 --decode > security/unica_platform.pk8
+            echo -n "$PLATFORM_KEY_PEM" | base64 --decode > security/unica_platform.x509.pem
+          else
+            echo "::warning::PLATFORM_KEY_PK8/PLATFORM_KEY_PEM secrets not set, building without custom platform keys"
+          fi
+
+      - name: Set up JDK 11
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '11'
+          cache: 'gradle'
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 'latest'
+
+      - name: Build dependencies
+        run: source ./buildenv.sh ${{ matrix.target }}
+
+      - name: Download stock firmwares
+        run: |
+          source ./buildenv.sh ${{ matrix.target }}
+          ./scripts/download_fw.sh
+
+      - name: Extract stock firmwares
+        run: |
+          source ./buildenv.sh ${{ matrix.target }}
+          ./scripts/extract_fw.sh
+
+      # push / PR: compile check only (no flashable output)
+      - name: Build ROM (check only)
+        if: github.event_name != 'workflow_dispatch'
+        run: |
+          source ./buildenv.sh ${{ matrix.target }}
+          ./scripts/make_rom.sh --no-rom-zip --no-rom-tar
+
+      # manual run: full build with flashable zip
+      - name: Build ROM
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          source ./buildenv.sh ${{ matrix.target }}
+          ./scripts/make_rom.sh
+
+      - name: Upload ROM
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: UN1CA-${{ matrix.target }}
+          path: |
+            out/*.zip
+            out/*.tar
+          if-no-files-found: error
+          retention-days: 7
